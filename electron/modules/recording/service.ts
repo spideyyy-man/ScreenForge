@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { RecordingStreamManager, type RecordingStreamKind } from './stream-writer';
 import type {
   AreaCrop,
   CursorEvent,
@@ -1262,6 +1263,37 @@ export async function saveCameraCapture(buffer: ArrayBuffer): Promise<string> {
   const tempPath = createTempPath('screenforge-camera', 'webm');
   await fs.writeFile(tempPath, Buffer.from(buffer));
   return tempPath;
+}
+
+export type { RecordingStreamKind } from './stream-writer';
+
+const recordingStreamManager = new RecordingStreamManager(createTempPath);
+
+export async function beginRecordingStream(
+  senderId: number,
+  kind: RecordingStreamKind,
+): Promise<string> {
+  return recordingStreamManager.begin(senderId, kind);
+}
+
+export async function appendRecordingStream(
+  senderId: number,
+  sessionId: string,
+  buffer: ArrayBuffer,
+): Promise<void> {
+  return recordingStreamManager.append(senderId, sessionId, buffer);
+}
+
+export async function finishRecordingStream(senderId: number, sessionId: string): Promise<string> {
+  return recordingStreamManager.finish(senderId, sessionId);
+}
+
+export async function abortRecordingStream(senderId: number, sessionId: string): Promise<void> {
+  return recordingStreamManager.abort(senderId, sessionId);
+}
+
+export async function abortRecordingStreamsForSender(senderId: number): Promise<void> {
+  return recordingStreamManager.abortForSender(senderId);
 }
 
 /**

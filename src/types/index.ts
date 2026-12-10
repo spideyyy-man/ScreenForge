@@ -930,6 +930,10 @@ export interface ScreenforgeAPI {
   saveRecording: (buffer: ArrayBuffer) => Promise<string>;
   saveAudioCapture: (buffer: ArrayBuffer) => Promise<string>;
   saveCameraCapture: (buffer: ArrayBuffer) => Promise<string>;
+  beginRecordingStream: (kind: 'microphone' | 'camera' | 'screen') => Promise<string>;
+  appendRecordingStream: (sessionId: string, buffer: ArrayBuffer) => Promise<void>;
+  finishRecordingStream: (sessionId: string) => Promise<string>;
+  abortRecordingStream: (sessionId: string) => Promise<void>;
   mergeAudio: (videoPath: string, audioPath: string) => Promise<string>;
   recordingFinished: (data: RecordingResult) => void;
   recordingFailed: (message: string) => void;

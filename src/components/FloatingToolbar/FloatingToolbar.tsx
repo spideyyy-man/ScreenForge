@@ -104,6 +104,66 @@ function chooseCameraRecorderOptions(): MediaRecorderOptions {
     : { videoBitsPerSecond: CAMERA_CAPTURE_BITRATE };
 }
 
+interface RecorderChunkQueue {
+  append(blob: Blob): boolean;
+  finish(): Promise<string>;
+  abort(): Promise<void>;
+}
+
+const MAX_PENDING_RECORDING_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Serializes MediaRecorder chunks into a main-process file writer.
+ * The pending-byte cap prevents a slow disk from recreating an unbounded
+ * renderer-side queue.
+ */
+function createRecorderChunkQueue(sessionId: string, label: string): RecorderChunkQueue {
+  let writeQueue: Promise<void> = Promise.resolve();
+  let pendingBytes = 0;
+  let failure: Error | null = null;
+
+  return {
+    append(blob) {
+      if (failure) {
+        return false;
+      }
+      if (pendingBytes + blob.size > MAX_PENDING_RECORDING_BYTES) {
+        failure = new Error(`${label} recording writer exceeded its 32 MB pending-data limit.`);
+        return false;
+      }
+
+      pendingBytes += blob.size;
+      const operation = writeQueue.then(async () => {
+        if (failure) {
+          return;
+        }
+        await window.screenforge.appendRecordingStream(sessionId, await blob.arrayBuffer());
+      });
+      writeQueue = operation
+        .catch((error: unknown) => {
+          failure ??= error instanceof Error ? error : new Error(String(error));
+        })
+        .finally(() => {
+          pendingBytes -= blob.size;
+        });
+      return true;
+    },
+    async finish() {
+      await writeQueue;
+      if (failure) {
+        await window.screenforge.abortRecordingStream(sessionId);
+        throw failure;
+      }
+      return window.screenforge.finishRecordingStream(sessionId);
+    },
+    async abort() {
+      failure ??= new Error(`${label} recording stream was aborted.`);
+      await window.screenforge.abortRecordingStream(sessionId);
+      await writeQueue;
+    },
+  };
+}
+
 const Divider = () => {
   return <div className="h-6 w-px bg-sf-border-lt" />;
 };
@@ -427,7 +487,7 @@ export const FloatingToolbar = () => {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const audioCaptureQueueRef = useRef<RecorderChunkQueue | null>(null);
   const analyserRafRef = useRef<number | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const recordStateRef = useRef<RecordState>('idle');
@@ -436,12 +496,13 @@ export const FloatingToolbar = () => {
   // Wayland: from the countdown's end until startRecording() settles, and whether the picked
   // share was ended from the system meanwhile (the start then stops right after, or fails quietly).
   const startingRecordingRef = useRef(false);
+  const stopInProgressRef = useRef(false);
   const shareEndedDuringStartRef = useRef(false);
   const micLevelRef = useRef(0);
   const micUiUpdateTsRef = useRef(0);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const cameraRecorderRef = useRef<MediaRecorder | null>(null);
-  const cameraChunksRef = useRef<Blob[]>([]);
+  const cameraCaptureQueueRef = useRef<RecorderChunkQueue | null>(null);
   // Wayland (Linux): the toolbar records the screen itself from the PipeWire
   // portal stream — the main process can't grab the screen on Wayland.
   const captureBackendRef = useRef<CaptureBackend>('native');
@@ -449,7 +510,7 @@ export const FloatingToolbar = () => {
   const [portalCapture, setPortalCapture] = useState(false);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenRecorderRef = useRef<MediaRecorder | null>(null);
-  const screenChunksRef = useRef<Blob[]>([]);
+  const screenCaptureQueueRef = useRef<RecorderChunkQueue | null>(null);
   const [screenTrack, setScreenTrack] = useState<MediaStreamTrack | null>(null);
   // Wayland: the screen picked through the capture helper, which records it without the system
   // pointer (the editor draws the cursor). Chromium's share is the fallback, and is used for windows.
@@ -1090,7 +1151,7 @@ export const FloatingToolbar = () => {
             captureSourceRef.current = { kind: tab, displaySurface: 'monitor' };
             await window.screenforge.startRecording(sourceId, cropArea);
           } else {
-            startWaylandRecorder();
+            await startWaylandRecorder();
             await window.screenforge.startRecording(sourceId, cropArea, { rendererCapture: true });
           }
         } catch (err) {
@@ -1141,29 +1202,69 @@ export const FloatingToolbar = () => {
     // Mic level visualisation is unused during recording — stop the RAF/FFT loop.
     stopAnalyserLoop();
 
-    // Start mic recording if enabled (after FFmpeg is confirmed capturing)
+    // Start mic recording only after its disk-backed stream is ready.
     if (micEnabled && micStreamRef.current) {
-      audioChunksRef.current = [];
-      const recorder = new MediaRecorder(micStreamRef.current);
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          audioChunksRef.current.push(e.data);
-        }
-      };
-      mediaRecorderRef.current = recorder;
-      recorder.start(1000);
+      let queue: RecorderChunkQueue | null = null;
+      try {
+        const sessionId = await window.screenforge.beginRecordingStream('microphone');
+        queue = createRecorderChunkQueue(sessionId, 'Microphone');
+        audioCaptureQueueRef.current = queue;
+        const recorder = new MediaRecorder(micStreamRef.current);
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0 && !queue?.append(e.data)) {
+            recorder.ondataavailable = null;
+            try {
+              recorder.stop();
+            } catch {
+              /* already stopped */
+            }
+            audioCaptureQueueRef.current = null;
+            void queue
+              ?.abort()
+              .catch((error) => console.error('[audio] stream abort failed:', error));
+            window.screenforge.systemWarning(t('captureFailed', { ns: 'screenshot' }));
+          }
+        };
+        mediaRecorderRef.current = recorder;
+        recorder.start(1000);
+      } catch (error) {
+        audioCaptureQueueRef.current = null;
+        await queue?.abort().catch(() => undefined);
+        console.error('[audio] could not start disk-backed recording:', error);
+        window.screenforge.systemWarning(getErrorMessage(error));
+      }
     }
 
     if (cameraEnabled && cameraStreamRef.current) {
-      cameraChunksRef.current = [];
-      const recorder = new MediaRecorder(cameraStreamRef.current, chooseCameraRecorderOptions());
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
-          cameraChunksRef.current.push(e.data);
-        }
-      };
-      cameraRecorderRef.current = recorder;
-      recorder.start(1000);
+      let queue: RecorderChunkQueue | null = null;
+      try {
+        const sessionId = await window.screenforge.beginRecordingStream('camera');
+        queue = createRecorderChunkQueue(sessionId, 'Camera');
+        cameraCaptureQueueRef.current = queue;
+        const recorder = new MediaRecorder(cameraStreamRef.current, chooseCameraRecorderOptions());
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0 && !queue?.append(e.data)) {
+            recorder.ondataavailable = null;
+            try {
+              recorder.stop();
+            } catch {
+              /* already stopped */
+            }
+            cameraCaptureQueueRef.current = null;
+            void queue
+              ?.abort()
+              .catch((error) => console.error('[camera] stream abort failed:', error));
+            window.screenforge.systemWarning(t('cameraCaptureFailed'));
+          }
+        };
+        cameraRecorderRef.current = recorder;
+        recorder.start(1000);
+      } catch (error) {
+        cameraCaptureQueueRef.current = null;
+        await queue?.abort().catch(() => undefined);
+        console.error('[camera] could not start disk-backed recording:', error);
+        window.screenforge.systemWarning(t('cameraCaptureFailed'));
+      }
     }
 
     if (sourceLostDuringStartRef.current) {
@@ -1400,9 +1501,10 @@ export const FloatingToolbar = () => {
     setDiscardConfirming(false);
     setRecordState('idle');
 
-    // Stop mic recorder without saving
+    // Stop mic recorder without saving and remove its partial file.
     const micRecorder = mediaRecorderRef.current;
     if (micRecorder && micRecorder.state !== 'inactive') {
+      micRecorder.ondataavailable = null;
       try {
         micRecorder.stop();
       } catch {
@@ -1410,11 +1512,14 @@ export const FloatingToolbar = () => {
       }
     }
     mediaRecorderRef.current = null;
-    audioChunksRef.current = [];
+    const audioQueue = audioCaptureQueueRef.current;
+    audioCaptureQueueRef.current = null;
+    await audioQueue?.abort().catch((error) => console.error('[audio] discard failed:', error));
 
-    // Stop camera recorder without saving
+    // Stop camera recorder without saving and remove its partial file.
     const camRecorder = cameraRecorderRef.current;
     if (camRecorder && camRecorder.state !== 'inactive') {
+      camRecorder.ondataavailable = null;
       try {
         camRecorder.stop();
       } catch {
@@ -1422,7 +1527,9 @@ export const FloatingToolbar = () => {
       }
     }
     cameraRecorderRef.current = null;
-    cameraChunksRef.current = [];
+    const cameraQueue = cameraCaptureQueueRef.current;
+    cameraCaptureQueueRef.current = null;
+    await cameraQueue?.abort().catch((error) => console.error('[camera] discard failed:', error));
     stopCameraPreview();
 
     discardWaylandPortalCapture();
@@ -1445,6 +1552,11 @@ export const FloatingToolbar = () => {
   }
 
   async function handleStop() {
+    if (stopInProgressRef.current) {
+      return;
+    }
+    stopInProgressRef.current = true;
+
     // What this recording captured, taken now: a next recording may start
     // (and set its own) before this one has finished saving.
     const captureSource = captureSourceRef.current;
@@ -1580,6 +1692,7 @@ export const FloatingToolbar = () => {
       });
       window.screenforge.recordingFailed(message);
     } finally {
+      stopInProgressRef.current = false;
       setIsSavingRecording(false);
       await window.screenforge.clearAppendMode().catch(() => undefined);
       setIsAppendMode(false);
@@ -1786,12 +1899,14 @@ export const FloatingToolbar = () => {
   }
 
   /** Records the stream picked in the share dialog, once the countdown is over. */
-  function startWaylandRecorder(): void {
+  async function startWaylandRecorder(): Promise<void> {
     const stream = screenStreamRef.current;
     if (!stream) {
       throw new Error('Nothing was picked to record.');
     }
-    screenChunksRef.current = [];
+    const sessionId = await window.screenforge.beginRecordingStream('screen');
+    const queue = createRecorderChunkQueue(sessionId, 'Screen');
+    screenCaptureQueueRef.current = queue;
     const [videoTrack] = stream.getVideoTracks();
     // The portal, not the toolbar, decides what's shared: a tab, a window or a screen.
     const displaySurface = displaySurfaceOf(videoTrack);
@@ -1816,8 +1931,10 @@ export const FloatingToolbar = () => {
       videoBitsPerSecond,
     });
     recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) {
-        screenChunksRef.current.push(e.data);
+      if (e.data.size > 0 && !queue.append(e.data)) {
+        recorder.ondataavailable = null;
+        window.screenforge.systemWarning(t('captureFailed', { ns: 'screenshot' }));
+        void queue.abort().finally(() => handleStop());
       }
     };
     screenRecorderRef.current = recorder;
@@ -1831,6 +1948,9 @@ export const FloatingToolbar = () => {
   } | null> {
     const recorder = screenRecorderRef.current;
     if (!recorder || recorder.state === 'inactive') {
+      const queue = screenCaptureQueueRef.current;
+      screenCaptureQueueRef.current = null;
+      await queue?.abort().catch(() => undefined);
       stopWaylandStream();
       return null;
     }
@@ -1842,17 +1962,16 @@ export const FloatingToolbar = () => {
       recorder.addEventListener(
         'stop',
         async () => {
-          const blob = new Blob(screenChunksRef.current, { type: 'video/webm' });
-          screenChunksRef.current = [];
+          const queue = screenCaptureQueueRef.current;
+          screenCaptureQueueRef.current = null;
           screenRecorderRef.current = null;
           stopWaylandStream();
 
           try {
-            if (blob.size === 0) {
-              throw new Error('Screen capture did not produce any video data.');
+            if (!queue) {
+              throw new Error('Screen capture writer was not initialized.');
             }
-            const buffer = await blob.arrayBuffer();
-            const webmPath = await window.screenforge.saveRecording(buffer);
+            const webmPath = await queue.finish();
             resolve({ webmPath, width: settings?.width, height: settings?.height });
           } catch (err) {
             reject(err);
@@ -1869,6 +1988,7 @@ export const FloatingToolbar = () => {
   function discardWaylandPortalCapture(): void {
     const recorder = screenRecorderRef.current;
     if (recorder && recorder.state !== 'inactive') {
+      recorder.ondataavailable = null;
       try {
         recorder.stop();
       } catch {
@@ -1876,7 +1996,9 @@ export const FloatingToolbar = () => {
       }
     }
     screenRecorderRef.current = null;
-    screenChunksRef.current = [];
+    const queue = screenCaptureQueueRef.current;
+    screenCaptureQueueRef.current = null;
+    void queue?.abort().catch((error) => console.error('[screen] discard failed:', error));
     stopWaylandStream();
   }
 
@@ -1901,7 +2023,10 @@ export const FloatingToolbar = () => {
 
   async function stopMicRecording(): Promise<string | null> {
     const recorder = mediaRecorderRef.current;
+    const queue = audioCaptureQueueRef.current;
     if (!recorder || recorder.state === 'inactive') {
+      audioCaptureQueueRef.current = null;
+      await queue?.abort().catch(() => undefined);
       return null;
     }
 
@@ -1909,16 +2034,16 @@ export const FloatingToolbar = () => {
       recorder.addEventListener(
         'stop',
         async () => {
-          const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-          audioChunksRef.current = [];
           mediaRecorderRef.current = null;
+          audioCaptureQueueRef.current = null;
 
           try {
-            const buffer = await blob.arrayBuffer();
-            const audioPath = await window.screenforge.saveAudioCapture(buffer);
-            resolve(audioPath);
+            if (!queue) {
+              throw new Error('Microphone capture writer was not initialized.');
+            }
+            resolve(await queue.finish());
           } catch (err) {
-            console.error('[audio] saveAudioCapture failed:', err);
+            console.error('[audio] recording stream finalization failed:', err);
             resolve(null);
           }
         },
@@ -1932,7 +2057,10 @@ export const FloatingToolbar = () => {
 
   async function stopCameraRecording(): Promise<string | null> {
     const recorder = cameraRecorderRef.current;
+    const queue = cameraCaptureQueueRef.current;
     if (!recorder || recorder.state === 'inactive') {
+      cameraCaptureQueueRef.current = null;
+      await queue?.abort().catch(() => undefined);
       return null;
     }
 
@@ -1940,16 +2068,16 @@ export const FloatingToolbar = () => {
       recorder.addEventListener(
         'stop',
         async () => {
-          const blob = new Blob(cameraChunksRef.current, { type: 'video/webm' });
-          cameraChunksRef.current = [];
           cameraRecorderRef.current = null;
+          cameraCaptureQueueRef.current = null;
 
           try {
-            const buffer = await blob.arrayBuffer();
-            const cameraPath = await window.screenforge.saveCameraCapture(buffer);
-            resolve(cameraPath);
+            if (!queue) {
+              throw new Error('Camera capture writer was not initialized.');
+            }
+            resolve(await queue.finish());
           } catch (err) {
-            console.error('[camera] saveCameraCapture failed:', err);
+            console.error('[camera] recording stream finalization failed:', err);
             resolve(null);
           }
         },

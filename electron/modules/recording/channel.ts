@@ -1,10 +1,16 @@
+import type { WebContents } from 'electron';
 import { CH } from '../../channels';
-import { handleChannel, listenChannel } from '../../lib/ipc-main';
+import { handleChannel, handleChannelWithSender, listenChannel } from '../../lib/ipc-main';
 import type { ConcatRecordingsOptions, SelectedArea } from '../../../src/types/index';
 import {
   saveRecording,
   saveAudioCapture,
   saveCameraCapture,
+  beginRecordingStream,
+  appendRecordingStream,
+  finishRecordingStream,
+  abortRecordingStream,
+  abortRecordingStreamsForSender,
   mergeAudio,
   startRecording,
   stopRecording,
@@ -19,6 +25,8 @@ import {
   getCaptureBackend,
   getSystemAudioSupportForCapture,
 } from './service';
+
+const streamCleanupSenders = new WeakSet<WebContents>();
 
 export function registerRecordingChannels(): void {
   handleChannel<
@@ -71,6 +79,35 @@ export function registerRecordingChannels(): void {
 
   handleChannel<[ArrayBuffer], string>(CH.recording.SAVE_CAMERA, (buffer) =>
     saveCameraCapture(buffer),
+  );
+
+  handleChannelWithSender<['microphone' | 'camera' | 'screen'], string>(
+    CH.recording.STREAM_BEGIN,
+    async (sender, kind) => {
+      if (!streamCleanupSenders.has(sender)) {
+        streamCleanupSenders.add(sender);
+        sender.once('destroyed', () => {
+          streamCleanupSenders.delete(sender);
+          void abortRecordingStreamsForSender(sender.id);
+        });
+      }
+      const sessionId = await beginRecordingStream(sender.id, kind);
+      if (sender.isDestroyed()) {
+        await abortRecordingStream(sender.id, sessionId);
+        throw new Error('Recording window closed before capture could start.');
+      }
+      return sessionId;
+    },
+  );
+  handleChannelWithSender<[string, ArrayBuffer], void>(
+    CH.recording.STREAM_APPEND,
+    (sender, sessionId, buffer) => appendRecordingStream(sender.id, sessionId, buffer),
+  );
+  handleChannelWithSender<[string], string>(CH.recording.STREAM_FINISH, (sender, sessionId) =>
+    finishRecordingStream(sender.id, sessionId),
+  );
+  handleChannelWithSender<[string], void>(CH.recording.STREAM_ABORT, (sender, sessionId) =>
+    abortRecordingStream(sender.id, sessionId),
   );
 
   handleChannel<[string, string], string>(CH.recording.MERGE_AUDIO, (videoPath, audioPath) =>

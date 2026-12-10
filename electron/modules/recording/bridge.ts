@@ -47,6 +47,14 @@ export const recordingBridge = {
   saveRecording: createInvokeBridge<[ArrayBuffer], string>(CH.recording.SAVE),
   saveAudioCapture: createInvokeBridge<[ArrayBuffer], string>(CH.recording.SAVE_AUDIO),
   saveCameraCapture: createInvokeBridge<[ArrayBuffer], string>(CH.recording.SAVE_CAMERA),
+  beginRecordingStream: createInvokeBridge<['microphone' | 'camera' | 'screen'], string>(
+    CH.recording.STREAM_BEGIN,
+  ),
+  appendRecordingStream: createInvokeBridge<[string, ArrayBuffer], void>(
+    CH.recording.STREAM_APPEND,
+  ),
+  finishRecordingStream: createInvokeBridge<[string], string>(CH.recording.STREAM_FINISH),
+  abortRecordingStream: createInvokeBridge<[string], void>(CH.recording.STREAM_ABORT),
   mergeAudio: createInvokeBridge<[string, string], string>(CH.recording.MERGE_AUDIO),
   recordingFinished: createSendBridge<[RecordingResult]>(CH.recording.FINISHED),
   recordingFailed: createSendBridge<[string]>(CH.recording.FAILED),
