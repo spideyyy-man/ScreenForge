@@ -292,6 +292,25 @@ static Args ParseArgs(int argc, wchar_t* argv[]) {
 
 // ── main ──────────────────────────────────────────────────────────────────────
 int wmain(int argc, wchar_t* argv[]) {
+    // The helper reports global screen coordinates to Electron. Keep every
+    // Win32 coordinate API in physical pixels on mixed-DPI desktops; otherwise
+    // GetWindowRect and GetCursorInfo may be DPI-virtualized while the low-level
+    // mouse hook reports physical coordinates.
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        const DWORD error = GetLastError();
+        const DPI_AWARENESS_CONTEXT current = GetThreadDpiAwarenessContext();
+        const bool alreadyPerMonitorAware =
+            AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) ||
+            AreDpiAwarenessContextsEqual(current, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        if (!alreadyPerMonitorAware) {
+            fprintf(stderr,
+                    "ScreenforgeCapture: failed to enable per-monitor DPI awareness "
+                    "(error=%lu); refusing to emit inconsistent screen coordinates\n",
+                    error);
+            return 1;
+        }
+    }
+
     // Disable stdout/stderr buffering so the parent process sees events promptly.
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);

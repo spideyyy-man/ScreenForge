@@ -26,6 +26,37 @@ function waitForStreamClose(stream: ReturnType<typeof fsSync.createWriteStream>)
   return new Promise((resolve) => stream.once('close', resolve));
 }
 
+function waitForDrain(stream: ReturnType<typeof fsSync.createWriteStream>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      stream.removeListener('drain', onDrain);
+      stream.removeListener('close', onClose);
+      stream.removeListener('error', onError);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('Recording stream closed before buffered data was flushed.'));
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+
+    if (stream.destroyed || stream.closed) {
+      onClose();
+      return;
+    }
+
+    stream.once('drain', onDrain);
+    stream.once('close', onClose);
+    stream.once('error', onError);
+  });
+}
+
 async function destroyStream(stream: ReturnType<typeof fsSync.createWriteStream>): Promise<void> {
   if (stream.closed) {
     return;
@@ -104,9 +135,13 @@ export class RecordingStreamManager {
       if (session.error) {
         throw session.error;
       }
+      if (session.stream.destroyed || session.stream.closed || session.stream.writableEnded) {
+        throw new Error('Recording stream is no longer writable.');
+      }
+
       const canContinue = session.stream.write(Buffer.from(buffer));
       if (!canContinue) {
-        await once(session.stream, 'drain');
+        await waitForDrain(session.stream);
       }
       session.bytesWritten += buffer.byteLength;
     });

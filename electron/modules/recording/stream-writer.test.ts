@@ -65,6 +65,23 @@ describe('RecordingStreamManager', () => {
     expect(await readdir(tempDir)).toEqual(before);
   });
 
+  it('settles queued writes when a session is aborted before the write starts', async () => {
+    const before = await readdir(tempDir);
+    const sessionId = await manager.begin(35, 'camera');
+    const pendingAppend = manager.append(
+      35,
+      sessionId,
+      toArrayBuffer(Buffer.alloc(1024 * 1024, 0x42)),
+    );
+    const rejectedAppend = expect(pendingAppend).rejects.toThrow(
+      'Recording stream is no longer writable.',
+    );
+
+    await manager.abort(35, sessionId);
+    await rejectedAppend;
+    expect(await readdir(tempDir)).toEqual(before);
+  });
+
   it('cleans every open stream owned by a destroyed renderer', async () => {
     const ownedSession = await manager.begin(41, 'camera');
     const otherSession = await manager.begin(42, 'camera');
