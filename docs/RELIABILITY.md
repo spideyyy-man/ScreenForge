@@ -28,17 +28,17 @@ The native helper now requests Per-Monitor-V2 DPI awareness before initializing 
 
 ## System audio
 
-| Platform             | Capture path                                                           | System audio                                                                  |
-| -------------------- | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| macOS 13+            | native ScreenCaptureKit helper (`capturesAudio`, own process excluded) | Recorded                                                                      |
-| macOS 12 and earlier | FFmpeg AVFoundation fallback (`Capture screen N:none`)                 | Not recorded                                                                  |
-| Windows              | native helper, WASAPI loopback of the default output device            | Recorded (the helper logs and skips it if the device's mix format is unusual) |
-| Linux X11            | FFmpeg x11grab                                                         | Not recorded                                                                  |
-| Linux Wayland        | PipeWire portal stream via `getDisplayMedia({ audio: false })`         | Not recorded                                                                  |
+| Platform             | Capture path                                                             | System audio                                                                  |
+| -------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| macOS 13+            | native ScreenCaptureKit helper (`capturesAudio`, own process excluded)   | Recorded                                                                      |
+| macOS 12 and earlier | FFmpeg AVFoundation fallback (`Capture screen N:none`)                   | Not recorded                                                                  |
+| Windows              | native helper, WASAPI loopback of the default output device              | Recorded (the helper logs and skips it if the device's mix format is unusual) |
+| Linux X11            | FFmpeg x11grab + PulseAudio/PipeWire default-sink monitor when available | Recorded when the default sink monitor exists; otherwise video-only           |
+| Linux Wayland        | PipeWire portal stream via `getDisplayMedia({ audio: false })`           | Not recorded                                                                  |
 
-`getSystemAudioSupport()` (`electron/modules/recording/system-audio.ts`, tested) returns `supported` or a reason (`macos-too-old`, `linux-not-supported`, `platform-not-supported`). Where it isn't recorded, the microphone tooltip and the microphone menu say so in all seven languages. Before, it was just missing from the recording.
+`getSystemAudioSupport()` (`electron/modules/recording/system-audio.ts`) checks the current default output monitor on Linux X11 before reporting support. FFmpeg captures that monitor as AAC (48 kHz stereo, 192 kbps) alongside the video; if the exact default-sink monitor is missing, `pactl` is unavailable, or FFmpeg cannot open its PulseAudio input, recording safely falls back to video-only rather than capturing audio from the wrong output. The existing audio merge stage mixes the embedded system audio with the separately captured microphone track. Wayland system audio remains unsupported because the portal capture path is separate.
 
-Not done: recording Linux system audio from the PulseAudio/PipeWire monitor source (e.g. FFmpeg `-f pulse -i <sink>.monitor` next to x11grab, or `audio: true` on the portal request). That is a feature, and it needs a decision on mixing it with the microphone track.
+Linux X11 audio capture is covered by unit and mocked integration tests. A real Linux desktop test is still required to verify FFmpeg's PulseAudio input, actual playback capture, microphone mixing, and long-recording synchronization.
 
 ## Preview vs export
 
@@ -87,8 +87,10 @@ Run each on a release candidate and record pass/fail with the app log (`[recordi
 | A2  | macOS 12 (if still supported)                                                     | Hover the mic button, open the mic menu  | Note says system audio isn't recorded on this macOS version   |
 | A3  | Windows 10 and 11, default output device = speakers, then a USB/Bluetooth headset | Play music, record 10 s                  | Music is in the recording each time                           |
 | A4  | Windows, output device switched _during_ recording                                | Switch the default device mid-recording  | Note what happens (loopback is opened on the device at start) |
-| A5  | Linux X11 and Wayland                                                             | Hover the mic button, open the mic menu  | Note says system audio isn't recorded on Linux                |
-| A6  | Every OS, mic + system audio                                                      | Speak over music for 10 s                | Both are audible and in sync after export                     |
+| A5  | Linux X11 with PulseAudio/PipeWire and a default sink monitor                     | Play music, record 10 s                  | Music is present; output is AAC stereo at 48 kHz              |
+| A6  | Linux Wayland                                                                     | Hover the mic button, open the mic menu  | Note says system audio isn't recorded on Wayland              |
+| A7  | Linux X11, mic + system audio                                                     | Speak over music for 30 s                | Both are audible and in sync after export                     |
+| A8  | Every supported OS, mic + system audio                                            | Speak over music for 10 s                | Both are audible and in sync after export                     |
 
 ### Export
 

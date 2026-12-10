@@ -76,6 +76,7 @@ import {
   startWaylandShareRecording,
 } from './wayland-capture';
 import { getSystemAudioSupport } from './system-audio';
+import { getLinuxSystemAudioMonitorSource } from './linux-audio';
 import {
   normalizeKeyboardModifiers,
   normalizeKeyLabel,
@@ -330,10 +331,16 @@ export function getCaptureBackend(): CaptureBackend {
 }
 
 /** Whether this machine's capture path records system audio, and why not. */
-export function getSystemAudioSupportForCapture(): SystemAudioSupport {
+export async function getSystemAudioSupportForCapture(): Promise<SystemAudioSupport> {
+  const captureBackend = getCaptureBackend();
+  const linuxSystemAudioAvailable =
+    process.platform === 'linux' && captureBackend === 'ffmpeg-x11'
+      ? Boolean(await getLinuxSystemAudioMonitorSource())
+      : false;
   return getSystemAudioSupport({
     platform: process.platform,
-    captureBackend: getCaptureBackend(),
+    captureBackend,
+    linuxSystemAudioAvailable,
   });
 }
 
@@ -441,11 +448,17 @@ function buildCaptureArgs(
   display: Electron.Display,
   outPath: string,
   captureArea?: CaptureBounds,
+  audioMonitorSource?: string | null,
 ): string[] {
   const { x, y, width, height } = display.bounds;
 
   if (process.platform === 'linux' && getLinuxSessionType() === 'x11' && process.env.DISPLAY) {
-    return buildX11GrabArgs(captureArea ?? { x, y, width, height }, process.env.DISPLAY, outPath);
+    return buildX11GrabArgs(
+      captureArea ?? { x, y, width, height },
+      process.env.DISPLAY,
+      outPath,
+      audioMonitorSource,
+    );
   }
 
   if (process.platform === 'darwin') {
@@ -1750,9 +1763,20 @@ export async function startRecording(
     } else {
       const bin = await getFFmpegPath();
       const captureArea = isWindowCapture && recordingArea ? recordingArea : undefined;
+      const audioMonitorSource =
+        process.platform === 'linux' && isLinuxX11
+          ? await getLinuxSystemAudioMonitorSource()
+          : null;
+      if (isLinuxX11) {
+        log.info('[recording:x11] system audio monitor', {
+          available: audioMonitorSource !== null,
+          source: audioMonitorSource,
+        });
+      }
       ffmpegCaptureSpawn = {
         bin,
-        buildArgs: (segmentPath) => buildCaptureArgs(display, segmentPath, captureArea),
+        buildArgs: (segmentPath) =>
+          buildCaptureArgs(display, segmentPath, captureArea, audioMonitorSource),
       };
       ffmpegSegments = [];
       ffmpegSegmentTransition = Promise.resolve();
@@ -1761,9 +1785,28 @@ export async function startRecording(
       try {
         await startFFmpegSegment(outPath);
       } catch (error) {
-        ffmpegCaptureSpawn = null;
-        emitRecordingActivityChanged();
-        throw error;
+        if (!audioMonitorSource) {
+          ffmpegCaptureSpawn = null;
+          emitRecordingActivityChanged();
+          throw error;
+        }
+
+        // Some FFmpeg distributions omit the PulseAudio input device, or the
+        // server can disappear between discovery and capture. Preserve screen
+        // recording by retrying once without system audio.
+        log.warn('[recording:x11] system audio input failed; retrying video-only', error);
+        await fs.unlink(outPath).catch(() => undefined);
+        ffmpegCaptureSpawn = {
+          bin,
+          buildArgs: (segmentPath) => buildCaptureArgs(display, segmentPath, captureArea),
+        };
+        try {
+          await startFFmpegSegment(outPath);
+        } catch (fallbackError) {
+          ffmpegCaptureSpawn = null;
+          emitRecordingActivityChanged();
+          throw fallbackError;
+        }
       }
 
       recordingStartTime = Date.now();

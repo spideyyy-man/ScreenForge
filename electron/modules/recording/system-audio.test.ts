@@ -28,6 +28,26 @@ describe('getSystemAudioSupport', () => {
     });
   });
 
+  it('supports Linux X11 when a PulseAudio/PipeWire monitor source is available', () => {
+    expect(
+      getSystemAudioSupport({
+        platform: 'linux',
+        captureBackend: 'ffmpeg-x11',
+        linuxSystemAudioAvailable: true,
+      }),
+    ).toEqual({ supported: true });
+  });
+
+  it('remains unsupported on Linux X11 when no monitor source is available', () => {
+    expect(
+      getSystemAudioSupport({
+        platform: 'linux',
+        captureBackend: 'ffmpeg-x11',
+        linuxSystemAudioAvailable: false,
+      }),
+    ).toEqual({ supported: false, reason: 'linux-not-supported' });
+  });
+
   it('is unsupported on Linux Wayland (the portal stream is recorded without audio)', () => {
     expect(getSystemAudioSupport({ platform: 'linux', captureBackend: 'wayland-portal' })).toEqual({
       supported: false,

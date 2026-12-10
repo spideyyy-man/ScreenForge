@@ -216,6 +216,11 @@ describe('recording service: multiple monitors', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    childProcessMock.execFile.mockImplementation(
+      (_command: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
+        callback(new Error('pactl unavailable in test environment'));
+      },
+    );
     sourcesMock.getDisplayIdForSource.mockReset().mockReturnValue(null);
     electronMock.screen.reset();
     electronMock.state.displays = [leftMonitor, primaryMonitor];

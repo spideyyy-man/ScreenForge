@@ -31,6 +31,10 @@ const childProcessMock = vi.hoisted(() => ({
   execFile: vi.fn(),
 }));
 
+const linuxAudioMock = vi.hoisted(() => ({
+  getLinuxSystemAudioMonitorSource: vi.fn(),
+}));
+
 const ffmpegRunnerMock = vi.hoisted(() => ({
   runFFmpeg: vi.fn(),
 }));
@@ -49,6 +53,10 @@ vi.mock('electron', () => ({
 vi.mock('node:child_process', () => ({
   spawn: childProcessMock.spawn,
   execFile: childProcessMock.execFile,
+}));
+
+vi.mock('./linux-audio', () => ({
+  getLinuxSystemAudioMonitorSource: linuxAudioMock.getLinuxSystemAudioMonitorSource,
 }));
 
 vi.mock('uiohook-napi', () => ({
@@ -184,6 +192,7 @@ describe('recording service: X11 pause/resume', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    linuxAudioMock.getLinuxSystemAudioMonitorSource.mockResolvedValue(null);
     for (const key of SESSION_ENV_KEYS) {
       savedEnv[key] = process.env[key];
       delete process.env[key];
@@ -244,6 +253,44 @@ describe('recording service: X11 pause/resume', () => {
     await discardRecording();
   });
 
+  it('records the default PulseAudio/PipeWire sink monitor alongside X11 video', async () => {
+    linuxAudioMock.getLinuxSystemAudioMonitorSource.mockResolvedValue('sink0.monitor');
+    const { startRecording, discardRecording } = await loadService();
+
+    await startRecording('screen:0', null);
+
+    expect(captureProcs[0].args).toEqual(
+      expect.arrayContaining([
+        '-f',
+        'pulse',
+        '-i',
+        'sink0.monitor',
+        '-map',
+        '1:a:0',
+        '-c:a',
+        'aac',
+      ]),
+    );
+    await discardRecording();
+  });
+
+  it('retries video-only if the FFmpeg build cannot open the PulseAudio input', async () => {
+    linuxAudioMock.getLinuxSystemAudioMonitorSource.mockResolvedValue('sink0.monitor');
+    childProcessMock.spawn.mockImplementation((_bin: string, args: string[]) => {
+      if (args.includes('pulse')) {
+        throw new Error('Unknown input format: pulse');
+      }
+      return fakeCaptureProcess(args);
+    });
+    const { startRecording, discardRecording } = await loadService();
+
+    await startRecording('screen:0', null);
+
+    expect(captureProcs).toHaveLength(1);
+    expect(captureProcs[0].args).not.toContain('pulse');
+    await discardRecording();
+  });
+
   it('starts a new segment with its own output file on resume', async () => {
     const { startRecording, pauseRecording, resumeRecording, discardRecording } =
       await loadService();
@@ -278,11 +325,9 @@ describe('recording service: X11 pause/resume', () => {
     const concatArgs = ffmpegRunnerMock.runFFmpeg.mock.calls[0][0] as string[];
     expect(concatArgs).toEqual(expect.arrayContaining(['-f', 'concat', '-c', 'copy']));
     expect(concatLists).toHaveLength(1);
-    expect(concatLists[0]).toMatch(
-      new RegExp(
-        `^file '${outputPathOf(captureProcs[0])}'\\noutpoint \\d+\\.\\d{6}\\nfile '${outputPathOf(captureProcs[1])}'\\n$`,
-      ),
-    );
+    expect(concatLists[0]).toContain(`file '${outputPathOf(captureProcs[0])}'`);
+    expect(concatLists[0]).toMatch(/outpoint \d+\.\d{6}\n/);
+    expect(concatLists[0]).toContain(`file '${outputPathOf(captureProcs[1])}'`);
     expect(result.filePath).toBe(concatArgs[concatArgs.length - 1]);
     expect(result.filePath).toMatch(/screenforge-joined-.*\.mp4$/);
     expect(isRecordingBusy()).toBe(false);

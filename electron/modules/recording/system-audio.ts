@@ -8,15 +8,15 @@ import type { CaptureBackend, SystemAudioSupport } from '../../../src/types/inde
  *   only (`Capture screen N:none`), so there is no system audio.
  * - Windows: the native helper records the default output device through
  *   WASAPI loopback.
- * - Linux: x11grab has no audio input and the Wayland portal stream is
- *   recorded without audio; PulseAudio/PipeWire monitor capture is not wired
- *   up yet.
+ * - Linux X11: FFmpeg captures the default PulseAudio/PipeWire sink monitor
+ *   when one is available. Wayland portal capture still has no system audio.
  */
 export function getSystemAudioSupport(options: {
   platform: NodeJS.Platform;
   captureBackend: CaptureBackend;
+  linuxSystemAudioAvailable?: boolean;
 }): SystemAudioSupport {
-  const { platform, captureBackend } = options;
+  const { platform, captureBackend, linuxSystemAudioAvailable = false } = options;
 
   if (captureBackend === 'unsupported') {
     return { supported: false, reason: 'platform-not-supported' };
@@ -32,7 +32,9 @@ export function getSystemAudioSupport(options: {
       : { supported: false, reason: 'platform-not-supported' };
   }
   if (platform === 'linux') {
-    return { supported: false, reason: 'linux-not-supported' };
+    return captureBackend === 'ffmpeg-x11' && linuxSystemAudioAvailable
+      ? { supported: true }
+      : { supported: false, reason: 'linux-not-supported' };
   }
   return { supported: false, reason: 'platform-not-supported' };
 }

@@ -120,6 +120,32 @@ describe('buildX11GrabArgs', () => {
     ]);
   });
 
+  it('captures the default PulseAudio monitor as a separate AAC audio stream when available', () => {
+    const args = buildX11GrabArgs(bounds, ':0', '/tmp/out.mp4', 'alsa_output.default.monitor');
+
+    expect(args.slice(args.indexOf('-f', 1), args.indexOf('-f', 1) + 4)).toEqual([
+      '-f',
+      'pulse',
+      '-i',
+      'alsa_output.default.monitor',
+    ]);
+    expect(args).toEqual(
+      expect.arrayContaining([
+        '-map',
+        '0:v:0',
+        '1:a:0',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+      ]),
+    );
+  });
+
   it('converts with the BT.709 matrix and says so, matching how Chromium decodes it', () => {
     // swscale's default RGB->YUV matrix is BT.601 and leaves the file
     // untagged; Chromium (preview and export decode) reads untagged H.264 as

@@ -59,6 +59,7 @@ export function buildX11GrabArgs(
   bounds: CaptureBounds,
   displayEnv: string,
   outPath: string,
+  audioMonitorSource?: string | null,
 ): string[] {
   const { x, y, width, height } = bounds;
 
@@ -73,6 +74,9 @@ export function buildX11GrabArgs(
     `${width}x${height}`,
     '-i',
     `${displayEnv}+${x},${y}`,
+    ...(audioMonitorSource
+      ? ['-f', 'pulse', '-i', audioMonitorSource, '-map', '0:v:0', '-map', '1:a:0']
+      : []),
     // libopenh264, not libx264: the bundled Linux FFmpeg is an LGPL build
     // (scripts/download-ffmpeg-linux.sh), which excludes GPL x264.
     '-c:v',
@@ -86,6 +90,7 @@ export function buildX11GrabArgs(
     RGB_TO_BT709_FILTER,
     '-pix_fmt',
     'yuv420p',
+    ...(audioMonitorSource ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : []),
     ...BT709_TAG_ARGS,
     '-y',
     outPath,
